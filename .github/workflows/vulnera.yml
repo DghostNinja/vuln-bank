@@ -57,6 +57,29 @@ jobs:
             --out vulnera.sarif \
             --fail-on high
 
+
+      - name: Generate technical and executive reports
+        if: always()
+        run: |
+          mkdir -p vulnera-reports
+          if [ -f "$RUNNER_TEMP/vulnera-data/vulnera.db" ]; then
+            ./vulnera report --data-dir "$RUNNER_TEMP/vulnera-data" --scan latest --kind tech --format pdf --out vulnera-reports/vulnera-technical.pdf
+            ./vulnera report --data-dir "$RUNNER_TEMP/vulnera-data" --scan latest --kind exec --format pdf --out vulnera-reports/vulnera-executive.pdf
+            ./vulnera report --data-dir "$RUNNER_TEMP/vulnera-data" --scan latest --kind tech --format html --out vulnera-reports/vulnera-technical.html
+            ./vulnera report --data-dir "$RUNNER_TEMP/vulnera-data" --scan latest --kind exec --format html --out vulnera-reports/vulnera-executive.html
+          else
+            echo "No scan database found; skipping report generation."
+          fi
+
+      - name: Upload technical and executive reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vulnera-reports
+          path: vulnera-reports/
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Upload SARIF results
         if: always()
         continue-on-error: true
