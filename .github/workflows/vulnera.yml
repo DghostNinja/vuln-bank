@@ -3,6 +3,8 @@ name: Vulnera Security Scan
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -43,30 +45,43 @@ jobs:
         if: github.event_name == 'pull_request'
         run: git fetch --no-tags origin "${{ github.base_ref }}"
 
-      - name: Scan changed lines, post pull request review and enforce gate
-        if: github.event_name == 'pull_request'
+      - name: Scan and enforce gate
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VULNERA_DATA_DIR: ${{ runner.temp }}/vulnera-data
         run: |
-          ./vulnera scan . \
-            --data-dir "$RUNNER_TEMP/vulnera-data" \
-            --diff-base "origin/${{ github.base_ref }}" \
-            --pr "${{ github.repository }}#${{ github.event.pull_request.number }}" \
-            --token-env GITHUB_TOKEN \
-            --format sarif \
-            --out vulnera.sarif \
-            --fail-on high
-
+          set +e
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ./vulnera scan . \
+              --data-dir "$VULNERA_DATA_DIR" \
+              --diff-base "origin/${{ github.base_ref }}" \
+              --pr "${{ github.repository }}#${{ github.event.pull_request.number }}" \
+              --token-env GITHUB_TOKEN \
+              --format sarif \
+              --out vulnera.sarif \
+              --fail-on high
+          else
+            ./vulnera scan . \
+              --data-dir "$VULNERA_DATA_DIR" \
+              --format sarif \
+              --out vulnera.sarif \
+              --fail-on high
+          fi
+          status=$?
+          echo "SCAN_EXIT=$status" >> "$GITHUB_ENV"
+          exit 0
 
       - name: Generate technical and executive reports
         if: always()
+        env:
+          VULNERA_DATA_DIR: ${{ runner.temp }}/vulnera-data
         run: |
           mkdir -p vulnera-reports
-          if [ -f "$RUNNER_TEMP/vulnera-data/vulnera.db" ]; then
-            ./vulnera report --data-dir "$RUNNER_TEMP/vulnera-data" --scan latest --kind tech --format pdf --out vulnera-reports/vulnera-technical.pdf
-            ./vulnera report --data-dir "$RUNNER_TEMP/vulnera-data" --scan latest --kind exec --format pdf --out vulnera-reports/vulnera-executive.pdf
-            ./vulnera report --data-dir "$RUNNER_TEMP/vulnera-data" --scan latest --kind tech --format html --out vulnera-reports/vulnera-technical.html
-            ./vulnera report --data-dir "$RUNNER_TEMP/vulnera-data" --scan latest --kind exec --format html --out vulnera-reports/vulnera-executive.html
+          if [ -f "$VULNERA_DATA_DIR/vulnera.db" ]; then
+            ./vulnera report --data-dir "$VULNERA_DATA_DIR" --scan latest --kind tech --format pdf --out vulnera-reports/vulnera-technical.pdf
+            ./vulnera report --data-dir "$VULNERA_DATA_DIR" --scan latest --kind exec --format pdf --out vulnera-reports/vulnera-executive.pdf
+            ./vulnera report --data-dir "$VULNERA_DATA_DIR" --scan latest --kind tech --format html --out vulnera-reports/vulnera-technical.html
+            ./vulnera report --data-dir "$VULNERA_DATA_DIR" --scan latest --kind exec --format html --out vulnera-reports/vulnera-executive.html
           else
             echo "No scan database found; skipping report generation."
           fi
@@ -83,7 +98,13 @@ jobs:
       - name: Upload SARIF results
         if: always()
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: vulnera.sarif
           category: vulnera
+
+      - name: Fail when the security gate fails
+        if: env.SCAN_EXIT != '0'
+        run: |
+          echo "Vulnera scan or gate failed (exit $SCAN_EXIT). Review the PR review, workflow log and vulnera-reports artifact."
+          exit 1
