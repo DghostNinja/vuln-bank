@@ -1,0 +1,66 @@
+name: Vulnera Security Scan
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  vulnera:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout Vulnera scanner
+        uses: actions/checkout@v4
+        with:
+          repository: DghostNinja/Vulnera
+          ref: main
+          path: .vulnera-src
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Build Vulnera
+        run: |
+          cd .vulnera-src
+          CGO_ENABLED=1 go build -o "$GITHUB_WORKSPACE/vulnera" ./cmd/vulnera
+          cd "$GITHUB_WORKSPACE"
+          rm -rf .vulnera-src
+
+      - name: Fetch base branch for pull request diff
+        if: github.event_name == 'pull_request'
+        run: git fetch --no-tags origin "${{ github.base_ref }}"
+
+      - name: Scan changed lines, post pull request review and enforce gate
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ./vulnera scan . \
+            --data-dir "$RUNNER_TEMP/vulnera-data" \
+            --diff-base "origin/${{ github.base_ref }}" \
+            --pr "${{ github.repository }}#${{ github.event.pull_request.number }}" \
+            --token-env GITHUB_TOKEN \
+            --format sarif \
+            --out vulnera.sarif \
+            --fail-on high
+
+      - name: Upload SARIF results
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: vulnera.sarif
+          category: vulnera
