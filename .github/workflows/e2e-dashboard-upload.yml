@@ -1,0 +1,133 @@
+name: Vuln-bank dashboard upload e2e
+
+on:
+  push:
+    branches: [e2e-dashboard-upload]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    env:
+      SCANNER_IMAGE: ghcr.io/dghostninja/vulnera-tools:latest
+      SERVER_IMAGE: ghcr.io/dghostninja/vulnera:latest
+      ADMIN_PASSWORD: e2e-upload-check-2027
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pull images
+        run: |
+          docker pull "$SERVER_IMAGE"
+          docker pull "$SCANNER_IMAGE"
+
+      - name: Start temporary Vulnera server
+        run: |
+          mkdir -p "$RUNNER_TEMP/server-data"
+          chmod 777 "$RUNNER_TEMP/server-data"
+          docker run -d --name vulnera-server --network host \
+            -e "VULNERA_ADMIN_PASSWORD=$ADMIN_PASSWORD" \
+            -v "$RUNNER_TEMP/server-data:/data" \
+            "$SERVER_IMAGE"
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+              echo "server is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs vulnera-server
+          exit 1
+
+      - name: Create API token
+        run: |
+          curl -fsS -c "$RUNNER_TEMP/cookies.txt" \
+            -H 'Content-Type: application/json' -H 'X-Vulnera-Request: 1' \
+            -d "{\"username\":\"admin\",\"password\":\"$ADMIN_PASSWORD\"}" \
+            http://127.0.0.1:8080/api/auth/login >/dev/null
+          curl -fsS -b "$RUNNER_TEMP/cookies.txt" \
+            -H 'Content-Type: application/json' -H 'X-Vulnera-Request: 1' \
+            -d '{"name":"e2e-ci"}' \
+            http://127.0.0.1:8080/api/tokens > "$RUNNER_TEMP/token.json"
+          TOK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$RUNNER_TEMP/token.json")
+          echo "::add-mask::$TOK"
+          echo "VULNERA_TOKEN=$TOK" >> "$GITHUB_ENV"
+          echo "api token created (${#TOK} chars)"
+
+      - name: Prepare folders and scan
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/vulnera-out" "$RUNNER_TEMP/vulnera-data"
+          chmod 777 "$GITHUB_WORKSPACE/vulnera-out" "$RUNNER_TEMP/vulnera-data"
+          set +e
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/scan" \
+            -v "$RUNNER_TEMP/vulnera-data:/data" \
+            -v "$GITHUB_WORKSPACE/vulnera-out:/out" \
+            "$SCANNER_IMAGE" scan /scan --data-dir /data \
+            --project "${{ github.event.repository.name }}" \
+            --format sarif --out /out/vulnera.sarif --fail-on high
+          echo "scan exit: $?"
+
+      - name: Upload scan to temporary dashboard
+        run: |
+          docker run --rm --network host \
+            -v "$GITHUB_WORKSPACE:/scan" \
+            -v "$RUNNER_TEMP/vulnera-data:/data" \
+            -v "$GITHUB_WORKSPACE/vulnera-out:/out" \
+            -e VULNERA_TOKEN \
+            "$SCANNER_IMAGE" upload \
+            --server "http://127.0.0.1:8080" \
+            --project "${{ github.event.repository.name }}" \
+            --token-env VULNERA_TOKEN \
+            --data-dir /data
+
+      - name: Upload the same scan again to check dedupe
+        run: |
+          docker run --rm --network host \
+            -v "$RUNNER_TEMP/vulnera-data:/data" \
+            -e VULNERA_TOKEN \
+            "$SCANNER_IMAGE" upload \
+            --server "http://127.0.0.1:8080" \
+            --project "${{ github.event.repository.name }}" \
+            --token-env VULNERA_TOKEN \
+            --data-dir /data
+
+      - name: Verify dashboard contents
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          tok = os.environ["VULNERA_TOKEN"]
+          def get(path):
+              req = urllib.request.Request("http://127.0.0.1:8080" + path, headers={"Authorization": "Bearer " + tok})
+              return json.loads(urllib.request.urlopen(req, timeout=30).read())
+          projects = get("/api/projects")["projects"]
+          matches = [p for p in projects if p["name"] == "vuln-bank"]
+          assert matches, [p["name"] for p in projects]
+          pid = matches[0]["id"]
+          scans = get(f"/api/scans?project_id={pid}&limit=10")["scans"]
+          assert len(scans) == 2, len(scans)
+          s = scans[0]
+          assert s["status"] == "completed", s["status"]
+          assert s["trigger"] == "ci", s["trigger"]
+          assert s["origin"].startswith("upload:"), s["origin"]
+          findings = get(f"/api/scans/{s['id']}/findings")["findings"]
+          assert findings, "uploaded scan has no findings"
+          allf = get(f"/api/findings?project_id={pid}&limit=5000")
+          total = allf["total"]
+          sev = {}
+          for f in findings:
+              sev[f["severity"]] = sev.get(f["severity"], 0) + 1
+          print("project:", matches[0]["name"], "| scans:", len(scans), "| findings in scan:", len(findings), "| project findings:", total, "| severity:", sorted(sev.items()))
+          assert total == len(findings), (total, len(findings))
+          assert s.get("summary", {}).get("total") == len(findings), s.get("summary")
+          print("E2E OK: uploaded scan visible in the dashboard, dedupe held across two uploads")
+          PY
+
+      - name: Server log tail
+        if: always()
+        run: docker logs --tail 40 vulnera-server || true
